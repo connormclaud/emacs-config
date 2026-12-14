@@ -868,6 +868,281 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
         )
   )
 
+(use-package agent-shell
+  :ensure t
+  :bind (("C-c s s" . agent-shell)
+         ("C-c s n" . agent-shell-new-shell)
+         ("C-c s w" . agent-shell-new-worktree-shell)
+         ("C-c s t" . agent-shell-toggle))
+  :custom
+  (agent-shell-preferred-agent-config '(preselect . antigravity))
+  (agent-shell-agent-configs
+   '(agent-shell-antigravity-make-agent-config
+     agent-shell-openai-make-codex-config))
+  (agent-shell-antigravity-acp-command '("agy" "acp" "--sandbox"))
+  :init
+  (defvar my/agent-shell-allow-file
+    (expand-file-name "agent-shell-allow.eld" user-emacs-directory)
+    "File storing persisted regexp allow rules for `agent-shell'.")
+  (defvar my/agent-shell-extra-directories nil
+    "Alist of (NAME . DIRECTORY) shortcuts added to the `agent-shell' session picker.")
+  (defun my/agent-shell-edit-allow-rules ()
+    "Open the persisted `agent-shell' allow rules file for editing."
+    (interactive)
+    (unless (file-exists-p my/agent-shell-allow-file)
+      (with-temp-file my/agent-shell-allow-file
+        (insert ";; Regexp allow rules for agent-shell permission prompts.\n()\n")))
+    (find-file my/agent-shell-allow-file))
+  (keymap-global-set "C-c s p" #'my/agent-shell-edit-allow-rules)
+  (with-eval-after-load 'consult
+    (defvar my/consult-source-agent-shell
+      `( :name     "Agent Shell"
+         :narrow   ?a
+         :hidden   t
+         :category buffer
+         :face     consult-buffer
+         :history  buffer-name-history
+         :state    ,#'consult--buffer-state
+         :items
+         ,(lambda ()
+            (consult--buffer-query :sort 'visibility
+                                   :mode 'agent-shell-mode
+                                   :as #'consult--buffer-pair)))
+      "Agent Shell buffer source for `consult-buffer'.")
+    (add-to-list 'consult-buffer-sources 'my/consult-source-agent-shell 'append))
+  :config
+  ;; Client-side allowlist workaround for agy acp omitting allow_always (#1897)
+  ;; and ignoring settings.json mcp/command allow rules (#1966).
+  (defvar my/agent-shell-allow-rules nil)
+  (defvar my/agent-shell-allow-file-mtime nil)
+  (defvar-local my/agent-shell-session-allow-rules nil)
+
+  (defun my/agent-shell-load-allow-rules ()
+    "Return persisted allow rules, reloading if the file changed on disk."
+    (if (file-exists-p my/agent-shell-allow-file)
+        (let ((mtime (file-attribute-modification-time
+                      (file-attributes my/agent-shell-allow-file))))
+          (unless (equal mtime my/agent-shell-allow-file-mtime)
+            (with-temp-buffer
+              (insert-file-contents my/agent-shell-allow-file)
+              (setq my/agent-shell-allow-rules
+                    (ignore-errors (read (current-buffer)))
+                    my/agent-shell-allow-file-mtime mtime))))
+      (setq my/agent-shell-allow-rules nil
+            my/agent-shell-allow-file-mtime nil))
+    my/agent-shell-allow-rules)
+
+  (defun my/agent-shell-save-allow-rules ()
+    "Write `my/agent-shell-allow-rules' to `my/agent-shell-allow-file'."
+    (require 'pp)
+    (with-temp-file my/agent-shell-allow-file
+      (insert ";; Regexp allow rules for agent-shell permission prompts.\n")
+      (pp my/agent-shell-allow-rules (current-buffer)))
+    (setq my/agent-shell-allow-file-mtime
+          (file-attribute-modification-time
+           (file-attributes my/agent-shell-allow-file))))
+
+  (defun my/agent-shell-permission-key (tool-call)
+    "Return match key string for TOOL-CALL, or nil for user questions."
+    (let* ((raw-input (map-elt tool-call :raw-input))
+           (server (map-elt raw-input 'ServerName))
+           (mcp-tool (map-elt raw-input 'ToolName))
+           (cmd (or (and (stringp (map-elt raw-input 'CommandLine))
+                         (map-elt raw-input 'CommandLine))
+                    (agent-shell--raw-input-command raw-input)))
+           (title (map-elt tool-call :title)))
+      (unless (or (map-elt raw-input 'question)
+                  (map-elt raw-input 'questions))
+        (cond
+         ((and (stringp server) (stringp mcp-tool))
+          (format "mcp:%s/%s" server mcp-tool))
+         ((and (stringp cmd) (not (string-empty-p cmd)))
+          cmd)
+         ((and (stringp title) (not (string-empty-p title)))
+          title)))))
+
+  (defun my/agent-shell-permission-responder (permission)
+    "Auto-approve PERMISSION when its key matches a session or persisted rule."
+    (when-let* ((key (my/agent-shell-permission-key (map-elt permission :tool-call)))
+                (rules (append my/agent-shell-session-allow-rules
+                               (my/agent-shell-load-allow-rules)))
+                ((seq-some (lambda (re)
+                             (and (stringp re)
+                                  (ignore-errors (string-match-p re key))))
+                           rules))
+                (choice (seq-find (lambda (opt)
+                                    (equal (map-elt opt :kind) "allow_once"))
+                                  (map-elt permission :options))))
+      (funcall (map-elt permission :respond) (map-elt choice :option-id))
+      (message "Auto-allowed: %s" key)
+      t))
+
+  (setq agent-shell-permission-responder-function
+        #'my/agent-shell-permission-responder)
+
+  (defun my/agent-shell--allow-and-respond (tool-call tool-call-id client state persist)
+    "Prompt for a regexp matching TOOL-CALL, record it, and approve."
+    (let* ((shell-buffer (map-elt state :buffer))
+           (key (my/agent-shell-permission-key tool-call))
+           (allow-action (seq-find (lambda (a) (equal (map-elt a :kind) "allow_once"))
+                                   (map-elt tool-call :permission-actions)))
+           (default-re (concat "^" (regexp-quote key) "$"))
+           (prompt (if persist "Persist allow regexp: " "Session allow regexp: "))
+           (pattern (read-string prompt default-re)))
+      (when (string-empty-p pattern)
+        (user-error "Empty allow regexp"))
+      (condition-case err
+          (string-match-p pattern "")
+        (invalid-regexp
+         (user-error "Invalid regexp: %s" (error-message-string err))))
+      (unless (string-match-p pattern key)
+        (unless (y-or-n-p (format "Pattern %S does not match %S; save anyway? " pattern key))
+          (user-error "Cancelled")))
+      (if persist
+          (progn
+            (my/agent-shell-load-allow-rules)
+            (unless (member pattern my/agent-shell-allow-rules)
+              (setq my/agent-shell-allow-rules
+                    (append my/agent-shell-allow-rules (list pattern)))
+              (my/agent-shell-save-allow-rules)))
+        (with-current-buffer shell-buffer
+          (cl-pushnew pattern my/agent-shell-session-allow-rules :test #'equal)))
+      (agent-shell--send-permission-response
+       :client client
+       :request-id (map-elt tool-call :permission-request-id)
+       :option-id (map-elt allow-action :option-id)
+       :state state
+       :tool-call-id tool-call-id
+       :message-text (format "Allowed (%s): %s"
+                             (if persist "persisted" "session")
+                             pattern))))
+
+  (defun my/agent-shell--augment-permission-dialog (orig-fn &rest args)
+    "Add Session (!) and Persist (P) buttons to permission dialogs."
+    (let* ((result (apply orig-fn args))
+           (tool-call (plist-get args :tool-call))
+           (tool-call-id (plist-get args :tool-call-id))
+           (client (plist-get args :client))
+           (state (plist-get args :state))
+           (key (my/agent-shell-permission-key tool-call))
+           (allow-action (seq-find (lambda (a) (equal (map-elt a :kind) "allow_once"))
+                                   (map-elt tool-call :permission-actions)))
+           (km-pos (next-single-property-change 0 'keymap result))
+           (keymap (and km-pos (get-text-property km-pos 'keymap result))))
+      (if (not (and key allow-action (keymapp keymap)
+                    (string-match "\n\n\n╰─\\'" result)))
+          result
+        (let* ((insert-pos (match-beginning 0))
+               (session-fn (lambda ()
+                             (interactive)
+                             (my/agent-shell--allow-and-respond
+                              tool-call tool-call-id client state nil)))
+               (persist-fn (lambda ()
+                             (interactive)
+                             (my/agent-shell--allow-and-respond
+                              tool-call tool-call-id client state t)))
+               (has-bang (lookup-key keymap (kbd "!")))
+               (extra-buttons nil))
+          (unless has-bang
+            (define-key keymap (kbd "!") session-fn)
+            (push (agent-shell--make-permission-button
+                   :text "Session (!)"
+                   :help "Edit regexp and allow for this session"
+                   :action session-fn
+                   :keymap keymap
+                   :char "!"
+                   :option "allow for this session"
+                   :navigatable t)
+                  extra-buttons))
+          (define-key keymap (kbd "P") persist-fn)
+          (push (agent-shell--make-permission-button
+                 :text "Persist (P)"
+                 :help "Edit regexp and save to agent-shell-allow.eld"
+                 :action persist-fn
+                 :keymap keymap
+                 :char "P"
+                 :option "persist allow rule"
+                 :navigatable t)
+                extra-buttons)
+          (concat (substring result 0 insert-pos)
+                  " "
+                  (mapconcat #'identity (nreverse extra-buttons) " ")
+                  (substring result insert-pos))))))
+
+  (advice-add 'agent-shell--make-tool-call-permission-text
+              :around #'my/agent-shell--augment-permission-dialog)
+
+  ;; Extra directory shortcuts for the session picker, configured via
+  ;; `my/agent-shell-extra-directories' as ((NAME . DIR) ...).
+  (defvar my/agent-shell--in-prompt-select-session nil)
+
+  (defun my/agent-shell--insert-extra-directory-choices (choices)
+    "Insert `my/agent-shell-extra-directories' after \"New shell\" in CHOICES."
+    (if (not (and my/agent-shell--in-prompt-select-session
+                  my/agent-shell-extra-directories))
+        choices
+      (let ((extra (mapcar (lambda (entry)
+                             (cons (format "New %s shell" (car entry))
+                                   (cons :extra-dir (cdr entry))))
+                           my/agent-shell-extra-directories)))
+        (if (eq (cdar choices) :new-shell)
+            (cons (car choices) (append extra (cdr choices)))
+          (append extra choices)))))
+
+  (defun my/agent-shell--handle-extra-directory-choice (orig-fn &rest args)
+    "Handle extra directory shortcuts and cross-directory session resume."
+    (let* ((my/agent-shell--in-prompt-select-session t)
+           (choice (apply orig-fn args)))
+      (cond
+       ((and (consp choice) (eq (car choice) :extra-dir))
+        (let* ((config (map-elt (agent-shell--state) :agent-config))
+               (dir (file-name-as-directory (expand-file-name (cdr choice))))
+               (default-directory dir))
+          (kill-buffer (map-elt (agent-shell--state) :buffer))
+          (let ((shell-buffer (agent-shell--start
+                               :config config
+                               :session-strategy agent-shell-session-strategy
+                               :new-session t
+                               :no-focus t
+                               :cwd dir)))
+            (if agent-shell-prefer-viewport-interaction
+                (agent-shell-viewport--show-buffer :shell-buffer shell-buffer)
+              (agent-shell--display-buffer shell-buffer)))
+          :other-shell))
+       ((and (listp choice)
+             (stringp (map-elt choice 'cwd))
+             (file-directory-p (map-elt choice 'cwd)))
+        (setq-local default-directory (file-name-as-directory (map-elt choice 'cwd)))
+        choice)
+       (t choice))))
+
+  ;; Codex filters session/list strictly by cwd; omit cwd so all sessions appear.
+  (defun my/agent-shell--codex-list-all-sessions (args)
+    "Drop :cwd from `agent-shell--list-sessions' ARGS for Codex."
+    (let ((state (plist-get args :state)))
+      (if (eq (map-nested-elt state '(:agent-config :identifier)) 'codex)
+          (plist-put (copy-sequence args) :cwd nil)
+        args)))
+
+  (advice-add 'agent-shell--apply-session-choices
+              :filter-return #'my/agent-shell--insert-extra-directory-choices)
+  (advice-add 'agent-shell--prompt-select-session
+              :around #'my/agent-shell--handle-extra-directory-choice)
+  (advice-add 'agent-shell--list-sessions
+              :filter-args #'my/agent-shell--codex-list-all-sessions))
+
+(use-package agent-shell-attention
+  :ensure (:host github :repo "ultronozm/agent-shell-attention.el")
+  :after agent-shell
+  :demand t
+  :bind (("C-c s a" . agent-shell-attention-jump)
+         ("C-c s d" . agent-shell-attention-dashboard)
+         ("C-c s i" . agent-shell-attention-jump-idle))
+  :config
+  (setopt agent-shell-attention-render-function
+          #'agent-shell-attention-render-active)
+  (agent-shell-attention-mode 1))
+
 ;;;; ============================================================
 ;;;; Python
 ;;;; ============================================================
@@ -1144,3 +1419,11 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
   (global-ligature-mode t))
 
 (set-face-attribute 'default nil :family "Iosevka" :height 150)
+
+;;;; ============================================================
+;;;; Machine-local overrides (untracked in git)
+;;;; ============================================================
+
+(let ((local-file (expand-file-name "local.el" user-emacs-directory)))
+  (when (file-exists-p local-file)
+    (load local-file)))
