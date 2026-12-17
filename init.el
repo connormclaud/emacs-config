@@ -343,7 +343,13 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
          ("C-c j t" . avy-goto-char-timer)
          ("C-c j r" . avy-resume))
   :init
-  (avy-setup-default))
+  (avy-setup-default)
+  :config
+  ;; `avy--visible-p' treats `buffer-invisibility-spec' = t as visible,
+  ;; matching collapsed tool outputs in `agent-shell-mode'.
+  (define-advice avy--visible-p (:override (s) fix-invisibility-spec-t)
+    "Use `invisible-p' so `buffer-invisibility-spec' = t hides invisible text."
+    (not (invisible-p s))))
 
 (use-package jinx
   :ensure t
