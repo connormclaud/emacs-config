@@ -935,6 +935,27 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
           #'agent-shell-attention-render-active)
   (agent-shell-attention-mode 1))
 
+(use-package vui
+  :ensure (:host github :repo "d12frosted/vui.el")
+  :defer t)
+
+(use-package agent-ui
+  :ensure (:host github :repo "smyrgeorge/agent-ui"
+                 :files (:defaults "bin" "assets" "skills"))
+  :after agent-shell
+  :demand t
+  :bind (:map agent-shell-mode-map
+              ("C-c C-q" . agent-ui-goto-question))
+  :config
+  ;; Find user-local npm global modules (~/.local/lib/node_modules) when node is in /usr/bin.
+  (with-eval-after-load 'agent-ui-math
+    (define-advice agent-ui-math--node-modules (:around (orig-fn) local-prefix)
+      (let ((local-modules (expand-file-name "~/.local/lib/node_modules/")))
+        (if (file-directory-p (expand-file-name "mathjax-full" local-modules))
+            local-modules
+          (funcall orig-fn)))))
+  (agent-ui-mode 1))
+
 ;;;; ============================================================
 ;;;; Terminal & Shell (Eshell + Eat)
 ;;;; ============================================================
