@@ -910,5 +910,78 @@ Returns `(:active BOOL :step INT :activity STRING)', or nil if unreadable."
 (add-hook 'shell-maker-finish-output-hook
           #'my/agent-shell--update-prompt-overlay)
 
+;;;; ============================================================
+;;;; Model + thought-level preset picker
+;;;; ============================================================
+
+(defvar my/agent-shell-presets nil
+  "Alist of (LABEL . (MODEL-ID . THOUGHT-LEVEL)) for `my/agent-shell-set-preset'.")
+
+;;;###autoload
+(defun my/agent-shell-set-preset ()
+  "Switch model and thought level from `my/agent-shell-presets'.
+Places the first inactive preset at the top and sets it as the default
+so pressing RET immediately switches away from the current preset."
+  (interactive)
+  (unless my/agent-shell-presets
+    (user-error "No presets configured in `my/agent-shell-presets'"))
+  (let* ((shell-buffer (or (agent-shell-shell-buffer :no-create t)
+                           (user-error "No active agent-shell buffer")))
+         (_ (unless (with-current-buffer shell-buffer
+                      (agent-shell-initialized-p))
+              (user-error "Shell not initialized yet: %s"
+                          (buffer-name shell-buffer))))
+         (cur-model (agent-shell-config-option-value
+                     :shell-buffer shell-buffer :category "model"))
+         (cur-thought (agent-shell-config-option-value
+                       :shell-buffer shell-buffer :category "thought_level"))
+         (preferred (seq-find (lambda (preset)
+                                (not (and (equal (cadr preset) cur-model)
+                                          (equal (cddr preset) cur-thought))))
+                              my/agent-shell-presets))
+         (ordered (if preferred
+                      (cons preferred (remq preferred my/agent-shell-presets))
+                    my/agent-shell-presets))
+         (labels (mapcar #'car ordered))
+         (default (car labels))
+         (label (completing-read
+                 (format-prompt "Preset" default)
+                 (lambda (string pred action)
+                   (if (eq action 'metadata)
+                       '(metadata
+                         (display-sort-function . identity)
+                         (cycle-sort-function . identity))
+                     (complete-with-action action labels string pred)))
+                 nil t nil nil default))
+         (preset (cdr (assoc label my/agent-shell-presets)))
+         (model (car preset))
+         (thought (cdr preset))
+         (set-thought
+          (lambda (_)
+            (agent-shell-set-config-option-value
+             :shell-buffer shell-buffer
+             :category "thought_level"
+             :value thought
+             :on-success (lambda (_) (message "Switched to %s" label))
+             :on-failure (lambda (err)
+                           (message "Failed to set thought_level: %s"
+                                    (or (map-nested-elt err '(:acp-error message))
+                                        (map-elt err :acp-error))))))))
+    (cond
+     ((and (equal model cur-model) (equal thought cur-thought))
+      (message "Already on %s" label))
+     ((equal model cur-model)
+      (funcall set-thought nil))
+     (t
+      (agent-shell-set-config-option-value
+       :shell-buffer shell-buffer
+       :category "model"
+       :value model
+       :on-success set-thought
+       :on-failure (lambda (err)
+                     (message "Failed to set model: %s"
+                              (or (map-nested-elt err '(:acp-error message))
+                                  (map-elt err :acp-error)))))))))
+
 (provide 'my-agent-shell)
 ;;; my-agent-shell.el ends here

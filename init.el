@@ -901,9 +901,13 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
     "File storing persisted regexp allow rules for `agent-shell'.")
   (defvar my/agent-shell-extra-directories nil
     "Alist of (NAME . DIRECTORY) shortcuts added to the `agent-shell' session picker.")
+  (defvar my/agent-shell-presets nil
+    "Alist of (LABEL . (MODEL-ID . THOUGHT-LEVEL)) for `my/agent-shell-set-preset'.")
   (autoload 'my/agent-shell-edit-allow-rules "my-agent-shell" nil t)
   (autoload 'my/agent-shell-open-subagent-transcript "my-agent-shell" nil t)
+  (autoload 'my/agent-shell-set-preset "my-agent-shell" nil t)
   (keymap-global-set "C-c s p" #'my/agent-shell-edit-allow-rules)
+  (keymap-global-set "C-c s m" #'my/agent-shell-set-preset)
   (with-eval-after-load 'consult
     (defvar my/consult-source-agent-shell
       `( :name     "Agent Shell"
