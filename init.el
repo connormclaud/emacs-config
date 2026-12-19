@@ -1078,9 +1078,13 @@ width, causing full-width TUI lines to wrap and push header/footer off screen."
 
 (use-package server
   :ensure nil
-  :defer t
+  :demand t
   :init
-  (setq server-socket-dir (expand-file-name "server" user-emacs-directory)))
+  (setq server-socket-dir (expand-file-name "server" user-emacs-directory))
+  :config
+  (unless (or noninteractive (server-running-p))
+    (server-start))
+  (setenv "EMACS_SOCKET_NAME" (expand-file-name server-name server-socket-dir)))
 
 (repeat-mode 1)
 
