@@ -961,10 +961,9 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
 ;;;; ============================================================
 
 (defun my/terminal-face-setup ()
-  "Use strict 1-cell `Iosevka Term' and disable wrapping in terminal buffers.
+  "Use strict 1-cell `Iosevka Term' in terminal buffers.
 Regular `Iosevka' renders symbols like `—', `▸', `●', `↑', `↓' at 2x cell
 width, causing full-width TUI lines to wrap and push header/footer off screen."
-  (setq-local truncate-lines t)
   (when (and (display-graphic-p)
              (find-font (font-spec :family "Iosevka Term")))
     (face-remap-add-relative 'default :family "Iosevka Term")))
@@ -980,6 +979,8 @@ width, causing full-width TUI lines to wrap and push header/footer off screen."
   :hook
   (eshell-mode . my/terminal-face-setup)
   (eshell-mode . (lambda ()
+                   ;; Wrap long lines at word boundaries without remapping C-a/C-e
+                   (setq-local word-wrap t)
                    ;; Avoid auto-popup swallowing RET in eshell; use TAB for corfu
                    (setq-local corfu-auto nil)
                    (keymap-local-set "M-r" #'consult-history))))
