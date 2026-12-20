@@ -8,11 +8,13 @@
 ;; - Antigravity account quota header indicator (`agy usage --json')
 ;; - Unified inline overlay above the live prompt showing:
 ;;   1. Live Antigravity subagent progress (by tailing brain `transcript.jsonl')
-;;   2. Queued follow-up prompts (`:pending-prompts')
+;;   2. Live Antigravity background bash tasks (by tailing brain `transcript.jsonl' + task logs)
+;;   3. Queued follow-up prompts (`:pending-prompts')
 
 ;;; Code:
 
 (require 'agent-shell)
+(require 'ansi-color)
 (require 'cl-lib)
 (require 'map)
 (require 'parse-time)
@@ -498,8 +500,23 @@ With prefix argument FORCE, bypass the refresh cooldown."
 (defvar-local my/agent-shell--agy-subagent-lines nil
   "Cached list of propertized live subagent status lines for the prompt overlay.")
 
+(defvar-local my/agent-shell--agy-task-scan-path nil
+  "Path of the session `transcript.jsonl' last scanned for background tasks.")
+
+(defvar-local my/agent-shell--agy-task-scan-pos 0
+  "Byte offset in `my/agent-shell--agy-task-scan-path' already scanned.")
+
+(defvar-local my/agent-shell--agy-tasks nil
+  "Hash table mapping background task ID to status plist.")
+
+(defvar-local my/agent-shell--agy-task-log-cache nil
+  "Hash table mapping background task ID to ((MTIME . SIZE) . LAST-LINE).")
+
+(defvar-local my/agent-shell--agy-task-lines nil
+  "Cached propertized live background task lines for the prompt overlay.")
+
 (defvar-local my/agent-shell--agy-subagent-subscribed nil
-  "Non-nil once Antigravity subagent event subscriptions are installed.")
+  "Non-nil once Antigravity live progress event subscriptions are installed.")
 
 (defun my/agent-shell--agy-unquote-arg (value)
   "Unwrap a JSON-encoded string VALUE stored inside `transcript.jsonl' tool args."
@@ -706,17 +723,198 @@ Returns `(:active BOOL :step INT :activity STRING)', or nil if unreadable."
           'help-echo help)))
      entries)))
 
+(defun my/agent-shell--agy-read-task-last-line (path)
+  "Return the last non-empty ANSI-stripped line from background task log PATH."
+  (when-let* ((attrs (file-attributes path))
+              (size (file-attribute-size attrs))
+              ((> size 0)))
+    (let ((start (max 0 (- size 4096))))
+      (with-temp-buffer
+        (insert-file-contents path nil start size)
+        (let* ((raw (ansi-color-filter-apply (buffer-string)))
+               (normalized (replace-regexp-in-string "\r+" "\n" raw))
+               (lines (split-string normalized "\n" t "[ \t]+")))
+          (car (last lines)))))))
+
+(defun my/agent-shell--agy-scan-tasks-transcript (session-id)
+  "Incrementally scan SESSION-ID's `transcript.jsonl' for background tasks."
+  (let ((path (expand-file-name
+               (format "%s/.system_generated/logs/transcript.jsonl" session-id)
+               my/agent-shell-agy-brain-dir)))
+    (unless (equal path my/agent-shell--agy-task-scan-path)
+      (setq my/agent-shell--agy-task-scan-path path
+            my/agent-shell--agy-task-scan-pos 0
+            my/agent-shell--agy-tasks (make-hash-table :test #'equal)
+            my/agent-shell--agy-task-log-cache (make-hash-table :test #'equal)))
+    (unless (hash-table-p my/agent-shell--agy-tasks)
+      (setq my/agent-shell--agy-tasks (make-hash-table :test #'equal)))
+    (unless (hash-table-p my/agent-shell--agy-task-log-cache)
+      (setq my/agent-shell--agy-task-log-cache (make-hash-table :test #'equal)))
+    (when-let* ((attrs (file-attributes path))
+                (size (file-attribute-size attrs)))
+      (when (< size my/agent-shell--agy-task-scan-pos)
+        (setq my/agent-shell--agy-task-scan-pos 0)
+        (clrhash my/agent-shell--agy-tasks)
+        (clrhash my/agent-shell--agy-task-log-cache))
+      (when (> size my/agent-shell--agy-task-scan-pos)
+        (let ((tasks my/agent-shell--agy-tasks)
+              (scan-pos my/agent-shell--agy-task-scan-pos)
+              (new-pos nil))
+          (with-temp-buffer
+            (insert-file-contents path nil scan-pos size)
+            (goto-char (point-max))
+            (when (search-backward "\n" nil t)
+              (let* ((nl-end (1+ (point)))
+                     (incomplete-bytes
+                      (string-bytes (buffer-substring-no-properties nl-end (point-max)))))
+                (delete-region nl-end (point-max))
+                (setq new-pos (- size incomplete-bytes)))
+              (goto-char (point-min))
+              (while (re-search-forward
+                      "Tool is running as a background task with task id:\\|Task id \\\\\"\\|cancell?ed\\."
+                      nil t)
+                (let ((line (buffer-substring-no-properties
+                             (line-beginning-position) (line-end-position))))
+                  (forward-line 1)
+                  (when-let* ((obj (ignore-errors
+                                     (json-parse-string line
+                                                        :object-type 'alist
+                                                        :array-type 'list
+                                                        :null-object nil
+                                                        :false-object nil)))
+                              (type (map-elt obj 'type))
+                              (content (map-elt obj 'content))
+                              ((stringp content)))
+                    (cond
+                     ((and (equal type "GENERIC")
+                           (equal (map-elt obj 'status) "RUNNING")
+                           (string-match
+                            "^Tool is running as a background task with task id: \\([^\n]+\\)"
+                            content))
+                      (let* ((tid (string-trim (match-string 1 content)))
+                             (desc (if (string-match "^Task Description: \\([^\n]+\\)" content)
+                                       (string-trim (match-string 1 content))
+                                     tid))
+                             (log (if (string-match
+                                       "^Task logs are available at: file://\\([^\n]+\\)"
+                                       content)
+                                      (string-trim (match-string 1 content))
+                                    (expand-file-name
+                                     (format "%s/.system_generated/tasks/%s.log"
+                                             session-id
+                                             (file-name-nondirectory tid))
+                                     my/agent-shell-agy-brain-dir)))
+                             (created (map-elt obj 'created_at))
+                             (start-time
+                              (or (and (stringp created)
+                                       (ignore-errors
+                                         (float-time (parse-iso8601-time-string created))))
+                                  (float-time))))
+                        (puthash tid
+                                 (list :id tid
+                                       :desc desc
+                                       :log log
+                                       :start-time start-time
+                                       :active t)
+                                 tasks)))
+                     ((and (equal type "SYSTEM_MESSAGE")
+                           (equal (map-elt obj 'source) "SYSTEM")
+                           (string-match
+                            "Task id \"\\([^\"]+\\)\" \\(finished\\|was cancell?ed\\|failed\\|timed out\\)"
+                            content))
+                      (when-let* ((tid (match-string 1 content))
+                                  (task (gethash tid tasks)))
+                        (puthash tid (plist-put (copy-sequence task) :active nil)
+                                 tasks)))
+                     ((and (equal type "GENERIC")
+                           (string-match "^Task \"\\([^\"]+\\)\" cancell?ed\\." content))
+                      (when-let* ((tid (match-string 1 content))
+                                  (task (gethash tid tasks)))
+                        (puthash tid (plist-put (copy-sequence task) :active nil)
+                                 tasks)))))))))
+          (when new-pos
+            (setq my/agent-shell--agy-task-scan-pos new-pos)))))))
+
+(defun my/agent-shell--agy-active-task-entries ()
+  "Return active background task plists for the current Antigravity shell."
+  (when-let* ((state (bound-and-true-p agent-shell--state))
+              ((eq (map-nested-elt state '(:agent-config :identifier)) 'antigravity))
+              (sid (map-nested-elt state '(:session :id)))
+              (turn-start my/agent-shell--agy-turn-start-time))
+    (my/agent-shell--agy-scan-tasks-transcript sid)
+    (let ((cutoff (- turn-start 2.0))
+          (now (float-time))
+          (entries nil))
+      (maphash
+       (lambda (tid task)
+         (when (plist-get task :active)
+           (let* ((start-time (plist-get task :start-time))
+                  (log (plist-get task :log))
+                  (attrs (and log (file-attributes log)))
+                  (log-mtime (and attrs
+                                  (float-time (file-attribute-modification-time attrs)))))
+             (when (or (>= start-time cutoff)
+                       (and log-mtime (>= log-mtime cutoff)))
+               (let* ((last-line
+                       (when attrs
+                         (let* ((key (cons log-mtime (file-attribute-size attrs)))
+                                (cached (gethash tid my/agent-shell--agy-task-log-cache)))
+                           (if (and cached (equal (car cached) key))
+                               (cdr cached)
+                             (let ((res (my/agent-shell--agy-read-task-last-line log)))
+                               (puthash tid (cons key res) my/agent-shell--agy-task-log-cache)
+                               res))))))
+                 (push (list :id tid
+                             :desc (plist-get task :desc)
+                             :elapsed (- now start-time)
+                             :last-line last-line
+                             :log log
+                             :start-time start-time)
+                       entries))))))
+       my/agent-shell--agy-tasks)
+      (sort entries (lambda (a b)
+                      (< (plist-get a :start-time)
+                         (plist-get b :start-time)))))))
+
+(defun my/agent-shell--agy-format-task-lines (entries width)
+  "Format active background bash task ENTRIES to fit WIDTH."
+  (let ((help "Live Antigravity background task (M-x my/agent-shell-open-task-log to view full log)"))
+    (mapcar
+     (lambda (entry)
+       (let* ((tag "bg task")
+              (max-width (max 20 (- width (length tag) 2)))
+              (raw-desc (replace-regexp-in-string
+                         "[ \t\n\r]+" " "
+                         (string-trim (or (plist-get entry :desc) "command"))))
+              (elapsed (my/agent-shell--agy-format-elapsed (plist-get entry :elapsed)))
+              (last-line (plist-get entry :last-line))
+              (meta (if (and last-line (not (string-empty-p last-line)))
+                        (let ((desc-cap (max 24 (/ max-width 2))))
+                          (format "%s (%s) · %s"
+                                  (truncate-string-to-width raw-desc desc-cap nil nil "…")
+                                  elapsed
+                                  last-line))
+                      (format "%s (%s)" raw-desc elapsed)))
+              (clipped (truncate-string-to-width meta max-width nil nil "…")))
+         (propertize
+          (concat (propertize tag 'face 'agent-shell-section-heading)
+                  "  "
+                  (propertize clipped 'face 'agent-shell-secondary))
+          'help-echo help)))
+     entries)))
+
 (defun my/agent-shell--agy-subagent-stop-polling ()
-  "Stop subagent polling and clear live progress lines in the current buffer."
+  "Stop live progress polling and clear live lines in the current buffer."
   (when (timerp my/agent-shell--agy-subagent-timer)
     (cancel-timer my/agent-shell--agy-subagent-timer))
   (setq my/agent-shell--agy-subagent-timer nil
         my/agent-shell--agy-turn-start-time nil
-        my/agent-shell--agy-subagent-lines nil)
+        my/agent-shell--agy-subagent-lines nil
+        my/agent-shell--agy-task-lines nil)
   (my/agent-shell--update-prompt-overlay))
 
 (defun my/agent-shell--agy-subagent-poll (buffer)
-  "Poll active subagents for BUFFER and update its inline prompt overlay."
+  "Poll active subagents and background tasks for BUFFER and update its overlay."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (if (not (and (derived-mode-p 'agent-shell-mode)
@@ -724,14 +922,18 @@ Returns `(:active BOOL :step INT :activity STRING)', or nil if unreadable."
           (my/agent-shell--agy-subagent-stop-polling)
         (let* ((win (get-buffer-window buffer t))
                (width (if win (window-body-width win) 80))
-               (entries (my/agent-shell--agy-active-subagent-entries))
-               (lines (and entries
-                           (my/agent-shell--agy-format-subagent-lines entries width))))
-          (setq my/agent-shell--agy-subagent-lines lines)
+               (sub-entries (my/agent-shell--agy-active-subagent-entries))
+               (task-entries (my/agent-shell--agy-active-task-entries))
+               (sub-lines (and sub-entries
+                               (my/agent-shell--agy-format-subagent-lines sub-entries width)))
+               (task-lines (and task-entries
+                                (my/agent-shell--agy-format-task-lines task-entries width))))
+          (setq my/agent-shell--agy-subagent-lines sub-lines
+                my/agent-shell--agy-task-lines task-lines)
           (my/agent-shell--update-prompt-overlay))))))
 
 (defun my/agent-shell--agy-subagent-start-polling (&optional initial-delay)
-  "Start polling Antigravity subagent transcripts in the current buffer."
+  "Start polling Antigravity subagent transcripts and background tasks."
   (unless my/agent-shell--agy-turn-start-time
     (setq my/agent-shell--agy-turn-start-time (float-time)))
   (unless (timerp my/agent-shell--agy-subagent-timer)
@@ -752,24 +954,41 @@ Returns `(:active BOOL :step INT :activity STRING)', or nil if unreadable."
              (or (map-elt raw 'TypeName)
                  (map-elt raw 'Recipient))))))
 
+(defun my/agent-shell--agy-bg-task-tool-p (tool-call)
+  "Return non-nil if TOOL-CALL runs or manages a shell command."
+  (let ((title (or (map-elt tool-call :title) ""))
+        (kind (map-elt tool-call :kind))
+        (raw (map-elt tool-call :raw-input)))
+    (or (equal kind "execute")
+        (string-match-p "run_command\\|manage_task" title)
+        (and (listp raw)
+             (or (map-elt raw 'CommandLine)
+                 (map-elt raw 'TaskId))))))
+
 (defun my/agent-shell--agy-subagent-on-event (buffer event)
-  "Handle `agent-shell' EVENT for Antigravity subagent tracking in BUFFER."
+  "Handle `agent-shell' EVENT for Antigravity live progress tracking in BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (pcase (map-elt event :event)
         ('input-submitted
          (setq my/agent-shell--agy-turn-start-time (float-time)
-               my/agent-shell--agy-subagent-lines nil)
-         (when-let* ((sid (map-nested-elt (agent-shell--state) '(:session :id)))
-                     (dir (expand-file-name
-                           (format "%s/.system_generated/subagents" sid)
-                           my/agent-shell-agy-brain-dir))
-                     ((file-directory-p dir)))
-           (my/agent-shell--agy-subagent-start-polling)))
+               my/agent-shell--agy-subagent-lines nil
+               my/agent-shell--agy-task-lines nil)
+         (when-let* ((sid (map-nested-elt (agent-shell--state) '(:session :id))))
+           (when (or (file-directory-p
+                      (expand-file-name
+                       (format "%s/.system_generated/subagents" sid)
+                       my/agent-shell-agy-brain-dir))
+                     (file-directory-p
+                      (expand-file-name
+                       (format "%s/.system_generated/tasks" sid)
+                       my/agent-shell-agy-brain-dir)))
+             (my/agent-shell--agy-subagent-start-polling))))
         ('tool-call-update
-         (when (my/agent-shell--agy-subagent-tool-p
-                (map-nested-elt event '(:data :tool-call)))
-           (my/agent-shell--agy-subagent-start-polling 0.5)))
+         (let ((tool-call (map-nested-elt event '(:data :tool-call))))
+           (when (or (my/agent-shell--agy-subagent-tool-p tool-call)
+                     (my/agent-shell--agy-bg-task-tool-p tool-call))
+             (my/agent-shell--agy-subagent-start-polling 0.5))))
         ((or 'turn-complete 'error 'clean-up)
          (my/agent-shell--agy-subagent-stop-polling))))))
 
@@ -813,14 +1032,63 @@ Returns `(:active BOOL :step INT :activity STRING)', or nil if unreadable."
       (user-error "Transcript not created yet: %s" path))
     (find-file-read-only-other-window path)))
 
+(defun my/agent-shell-open-task-log ()
+  "Open a background task's log file for the current Antigravity shell."
+  (interactive)
+  (unless (derived-mode-p 'agent-shell-mode)
+    (user-error "Not in an agent-shell buffer"))
+  (let* ((sid (or (map-nested-elt (agent-shell--state) '(:session :id))
+                  (user-error "No session ID")))
+         (_ (my/agent-shell--agy-scan-tasks-transcript sid))
+         (tasks nil))
+    (when (hash-table-p my/agent-shell--agy-tasks)
+      (maphash (lambda (_ task) (push task tasks)) my/agent-shell--agy-tasks))
+    (unless tasks
+      (user-error "No background tasks found for this session"))
+    (setq tasks
+          (sort tasks
+                (lambda (a b)
+                  (let ((aa (plist-get a :active))
+                        (ba (plist-get b :active)))
+                    (if (eq (not (null aa)) (not (null ba)))
+                        (> (plist-get a :start-time) (plist-get b :start-time))
+                      aa)))))
+    (let* ((choices
+            (mapcar (lambda (task)
+                      (let* ((short-id (file-name-nondirectory (plist-get task :id)))
+                             (state (if (plist-get task :active) "running" "done"))
+                             (desc (truncate-string-to-width
+                                    (replace-regexp-in-string
+                                     "[ \t\n\r]+" " "
+                                     (string-trim (or (plist-get task :desc) "")))
+                                    60 nil nil "…")))
+                        (cons (format "[%s] %s — %s" state short-id desc) task)))
+                    tasks))
+           (chosen (if (= (length choices) 1)
+                       (cdar choices)
+                     (cdr (assoc (completing-read "Background task log: " choices nil t)
+                                 choices))))
+           (path (plist-get chosen :log)))
+      (unless (and path (file-exists-p path))
+        (user-error "Task log not found: %s" path))
+      (find-file-read-only-other-window path)
+      (when (plist-get chosen :active)
+        (auto-revert-tail-mode 1)))))
+
 (add-hook 'agent-shell-mode-hook #'my/agent-shell--setup-agy-subagents)
 
-;; Attach to any already-open Antigravity shells (e.g. on hot-reload).
+;; Attach to any already-open Antigravity shells (e.g. on hot-reload),
+;; and kick off polling immediately if a turn is already in progress.
 (dolist (buf (buffer-list))
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (when (derived-mode-p 'agent-shell-mode)
-        (my/agent-shell--setup-agy-subagents)))))
+      (when (and (derived-mode-p 'agent-shell-mode)
+                 (eq (map-nested-elt (agent-shell--state)
+                                     '(:agent-config :identifier))
+                     'antigravity))
+        (my/agent-shell--setup-agy-subagents)
+        (when (bound-and-true-p shell-maker--busy)
+          (my/agent-shell--agy-subagent-start-polling 0.1))))))
 
 ;;;; ============================================================
 ;;;; Unified inline overlay above live prompt (subagents + queue)
@@ -862,6 +1130,7 @@ Returns `(:active BOOL :step INT :activity STRING)', or nil if unreadable."
              (pending (and (bound-and-true-p agent-shell--state)
                            (map-elt agent-shell--state :pending-prompts)))
              (lines (append my/agent-shell--agy-subagent-lines
+                            my/agent-shell--agy-task-lines
                             (when pending
                               (my/agent-shell--format-queue-lines pending width)))))
         (if (null lines)

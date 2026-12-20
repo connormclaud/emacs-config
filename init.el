@@ -905,6 +905,7 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
     "Alist of (LABEL . (MODEL-ID . THOUGHT-LEVEL)) for `my/agent-shell-set-preset'.")
   (autoload 'my/agent-shell-edit-allow-rules "my-agent-shell" nil t)
   (autoload 'my/agent-shell-open-subagent-transcript "my-agent-shell" nil t)
+  (autoload 'my/agent-shell-open-task-log "my-agent-shell" nil t)
   (autoload 'my/agent-shell-set-preset "my-agent-shell" nil t)
   (keymap-global-set "C-c s p" #'my/agent-shell-edit-allow-rules)
   (keymap-global-set "C-c s m" #'my/agent-shell-set-preset)
