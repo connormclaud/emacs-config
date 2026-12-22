@@ -335,7 +335,8 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
 
 (use-package avy
   :ensure t
-  :bind (("M-j" . avy-goto-char-2)
+  :bind (("M-j" . avy-goto-char-timer)
+         ("C-c j 2" . avy-goto-char-2)
          ("C-c j c" . avy-goto-char)
          ("C-c j w" . avy-goto-word-1)
          ("C-c j e" . avy-goto-word-0)
@@ -349,7 +350,25 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
   ;; matching collapsed tool outputs in `agent-shell-mode'.
   (define-advice avy--visible-p (:override (s) fix-invisibility-spec-t)
     "Use `invisible-p' so `buffer-invisibility-spec' = t hides invisible text."
-    (not (invisible-p s))))
+    (not (invisible-p s)))
+  ;; Keep `avy-goto-char-timer' open (no timeout) when matches hit 0,
+  ;; so a typo can be fixed with DEL or aborted with C-g instead of retrying.
+  (define-advice avy--read-candidates (:around (orig-fun &rest args) wait-on-no-match)
+    "Disable timeout when `avy-text' is non-empty and there are 0 matches."
+    (require 'cl-lib)
+    (let ((orig-read-char (symbol-function 'read-char)))
+      (cl-letf (((symbol-function 'read-char)
+                 (lambda (&optional prompt inherit-input-method seconds)
+                   (if (and prompt
+                            (not (string= avy-text ""))
+                            (string-prefix-p "0  " prompt))
+                       (funcall orig-read-char
+                                (replace-regexp-in-string ": \\'" " [DEL/C-g]: " prompt)
+                                inherit-input-method
+                                nil)
+                     (funcall orig-read-char
+                              prompt inherit-input-method seconds)))))
+        (apply orig-fun args)))))
 
 (use-package jinx
   :ensure t
