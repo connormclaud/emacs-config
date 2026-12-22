@@ -914,7 +914,6 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
   (autoload 'my/agent-shell-open-subagent-transcript "my-agent-shell" nil t)
   (autoload 'my/agent-shell-open-task-log "my-agent-shell" nil t)
   (autoload 'my/agent-shell-set-preset "my-agent-shell" nil t)
-  (keymap-global-set "C-c s p" #'my/agent-shell-edit-allow-rules)
   (keymap-global-set "C-c s m" #'my/agent-shell-set-preset)
   (with-eval-after-load 'consult
     (defvar my/consult-source-agent-shell
@@ -946,6 +945,13 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
   (setopt agent-shell-attention-render-function
           #'agent-shell-attention-render-active)
   (agent-shell-attention-mode 1))
+
+(use-package agent-shell-hq-peek
+  :ensure (:host github :repo "SreenivasVRao/agent-shell-hq"
+                 :main "agent-shell-hq-peek.el"
+                 :files ("agent-shell-hq-peek.el"))
+  :after agent-shell
+  :bind ("C-c s p" . agent-shell-hq-peek))
 
 (use-package vui
   :ensure (:host github :repo "d12frosted/vui.el")
