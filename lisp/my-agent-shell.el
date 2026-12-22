@@ -297,6 +297,34 @@
             :filter-args #'my/agent-shell--list-all-sessions)
 
 ;;;; ============================================================
+;;;; Persist temp shell transcripts outside /tmp/temp-XXXXXX
+;;;; ============================================================
+
+(defvar my/agent-shell-temp-transcript-dir
+  (expand-file-name "agent-shell/temp/.agent-shell/transcripts"
+                    user-emacs-directory)
+  "Persistent transcript directory for `agent-shell-new-temp-shell' buffers.")
+
+(defvar my/agent-shell--in-temp-shell nil)
+
+(defun my/agent-shell--mark-temp-shell (orig-fn &rest args)
+  "Bind `my/agent-shell--in-temp-shell' while creating a temp shell."
+  (let ((my/agent-shell--in-temp-shell t))
+    (apply orig-fn args)))
+
+(defun my/agent-shell--transcript-file-path ()
+  "Store temp shell transcripts persistently; use default path otherwise."
+  (if my/agent-shell--in-temp-shell
+      (expand-file-name (format-time-string "%F-%H-%M-%S.md")
+                        my/agent-shell-temp-transcript-dir)
+    (agent-shell--default-transcript-file-path)))
+
+(setq agent-shell-transcript-file-path-function
+      #'my/agent-shell--transcript-file-path)
+(advice-add 'agent-shell-new-temp-shell
+            :around #'my/agent-shell--mark-temp-shell)
+
+;;;; ============================================================
 ;;;; Antigravity account quota indicator (`agy usage --json')
 ;;;; ============================================================
 

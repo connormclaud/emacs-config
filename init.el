@@ -972,6 +972,17 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
   :after agent-shell
   :bind ("C-c s p" . agent-shell-hq-peek))
 
+(use-package agent-recall
+  :ensure t
+  :after agent-shell
+  :hook (agent-shell-mode . agent-recall-track-sessions)
+  :bind (("C-c s r" . agent-recall-consult-search)
+         ("C-c s b" . agent-recall-browse))
+  :custom
+  (agent-recall-search-paths '("~/source" "~/.config/emacs"))
+  (agent-recall-search-function 'consult-ripgrep)
+  (agent-recall-browse-sort 'modified-desc))
+
 (use-package vui
   :ensure (:host github :repo "d12frosted/vui.el")
   :defer t)
