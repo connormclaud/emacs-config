@@ -375,6 +375,13 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
   :custom
   (aw-keys '(?f ?j ?d ?k ?s ?l ?g ?h ?a))
   :config
+  (when (and (require 'posframe nil t) (posframe-workable-p))
+    (require 'ace-window-posframe)
+    (setq aw-posframe-position-handler
+          (lambda (info)
+            (let ((edges (window-body-pixel-edges (plist-get info :parent-window))))
+              (cons (car edges) (cadr edges)))))
+    (ace-window-posframe-mode 1))
   (defun my/ace-window (arg)
     "Ace-window: no prefix switches, C-u swaps, C-u C-u dispatches."
     (interactive "p")
