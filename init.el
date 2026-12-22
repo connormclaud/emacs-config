@@ -972,6 +972,18 @@ headings in the buffer bottom-to-top. Otherwise, process heading at point."
   :after agent-shell
   :bind ("C-c s p" . agent-shell-hq-peek))
 
+(use-package latex-to-svg-backend
+  :ensure (:host github :repo "alberti42/latex-to-svg-backend")
+  :defer t)
+
+(use-package agent-shell-math-renderer
+  :ensure (:host github :repo "alberti42/agent-shell-math-renderer")
+  :after agent-shell
+  :hook (agent-shell-mode . agent-shell-math-renderer-mode)
+  :custom
+  (agent-shell-math-renderer-engine 'ratex)
+  (agent-shell-math-renderer-fallback nil))
+
 (use-package agent-recall
   :ensure t
   :after agent-shell
